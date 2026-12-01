@@ -262,6 +262,9 @@ button.brand-lockup { border: 0; background: transparent; padding: 0; cursor: po
 .icon-btn:hover { background: var(--fill-2); color: var(--label); }
 .icon-btn svg { width: 18px; height: 18px; }
 .icon-btn.active { color: var(--green); }
+.demo-bar { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 12px; padding: 8px 16px; background: var(--brand-gold); color: #0E2745; font: var(--tx-subhead); font-weight: 600; text-align: center; }
+.demo-bar a { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.is-demo #board-new-list { display: none; }
 /* custom hover tooltip (native title's timing/visibility is inconsistent
    across browsers) — reuses --label/--bg so it auto-inverts per theme */
 [data-tip] { position: relative; }
@@ -579,6 +582,7 @@ button.stat:active { opacity: .55; }
 </div>
 
 <div id="app-root" hidden>
+  <div id="demo-bar" class="demo-bar" hidden><span>You're exploring a demo. Changes aren't saved.</span> <a href="/">Start your own list</a></div>
   <header class="navbar" id="app-navbar">
     <div class="navbar-inner">
       <div class="navbar-leading">
@@ -664,8 +668,9 @@ import {
   getRedirectResult, onAuthStateChanged, signOut
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import {
-  getFirestore, collection, doc, addDoc, updateDoc, deleteDoc, setDoc, getDoc, getDocs, onSnapshot, serverTimestamp,
-  query, orderBy, limit, arrayUnion, arrayRemove
+  getFirestore, collection as fsCollection, doc as fsDoc, addDoc as fsAddDoc, updateDoc as fsUpdateDoc, deleteDoc as fsDeleteDoc,
+  setDoc as fsSetDoc, getDoc as fsGetDoc, getDocs as fsGetDocs, onSnapshot as fsOnSnapshot, serverTimestamp,
+  query as fsQuery, orderBy as fsOrderBy, limit as fsLimit, arrayUnion, arrayRemove
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { getMessaging, getToken, deleteToken, onMessage, isSupported as messagingIsSupported } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-messaging.js";
 
@@ -682,6 +687,88 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const dbase = getFirestore(app);
+
+/* ---- Demo mode (/demo) ----
+   Visiting /demo runs the whole app against a throwaway in-memory copy of
+   Firestore, seeded with a sample list: no sign-in, nothing is saved, and
+   nothing touches the real database. Every Firestore call below goes
+   through these wrappers, which pass straight through to Firebase unless
+   DEMO is on. */
+const DEMO = /^\/demo\/?$/.test(location.pathname);
+const demoStore = {};
+const demoSubs = [];
+function demoParent(path) { return path.split("/").slice(0, -1).join("/"); }
+function demoClone(v) { return v == null ? v : JSON.parse(JSON.stringify(v)); }
+function demoDocSnap(path) {
+  return { id: path.split("/").pop(), exists: function () { return path in demoStore; }, data: function () { return demoClone(demoStore[path]); } };
+}
+function demoColSnap(ref) {
+  var prefix = ref.path + "/";
+  var docs = Object.keys(demoStore).filter(function (k) { return k.indexOf(prefix) === 0 && k.slice(prefix.length).indexOf("/") < 0; }).map(demoDocSnap);
+  (ref.cons || []).forEach(function (c) {
+    if (c.t === "o") docs.sort(function (a, b) { var x = a.data()[c.field] || 0, y = b.data()[c.field] || 0; return c.dir === "desc" ? y - x : x - y; });
+    if (c.t === "l") docs = docs.slice(0, c.n);
+  });
+  return { docs: docs, empty: !docs.length, size: docs.length, forEach: function (f) { docs.forEach(f); } };
+}
+function demoNotify(path) {
+  var parent = demoParent(path);
+  setTimeout(function () {
+    demoSubs.forEach(function (s) {
+      if (s.ref.__doc && s.ref.path === path) s.cb(demoDocSnap(path));
+      else if (s.ref.__col && s.ref.path === parent) s.cb(demoColSnap(s.ref));
+    });
+  }, 0);
+}
+function demoWrite(path, data, merge) {
+  demoStore[path] = merge && demoStore[path] ? Object.assign({}, demoStore[path], demoClone(data)) : demoClone(data);
+  demoNotify(path);
+}
+function demoId() { return "d" + Math.random().toString(36).slice(2, 10); }
+function collection(db) { var segs = Array.prototype.slice.call(arguments, 1); return DEMO ? { __col: true, path: segs.join("/") } : fsCollection.apply(null, arguments); }
+function doc(db) { var segs = Array.prototype.slice.call(arguments, 1); return DEMO ? { __doc: true, path: segs.join("/"), id: segs[segs.length - 1] } : fsDoc.apply(null, arguments); }
+function query(ref) { return DEMO ? { __col: true, path: ref.path, cons: Array.prototype.slice.call(arguments, 1) } : fsQuery.apply(null, arguments); }
+function orderBy(field, dir) { return DEMO ? { t: "o", field: field, dir: dir } : fsOrderBy(field, dir); }
+function limit(n) { return DEMO ? { t: "l", n: n } : fsLimit(n); }
+function addDoc(ref, data) { if (!DEMO) return fsAddDoc(ref, data); var id = demoId(); demoWrite(ref.path + "/" + id, data); return Promise.resolve({ id: id }); }
+function setDoc(ref, data, opts) { if (!DEMO) return fsSetDoc(ref, data, opts); demoWrite(ref.path, data, opts && opts.merge); return Promise.resolve(); }
+function updateDoc(ref, data) { if (!DEMO) return fsUpdateDoc(ref, data); demoWrite(ref.path, data, true); return Promise.resolve(); }
+function deleteDoc(ref) { if (!DEMO) return fsDeleteDoc(ref); delete demoStore[ref.path]; demoNotify(ref.path); return Promise.resolve(); }
+function getDoc(ref) { return DEMO ? Promise.resolve(demoDocSnap(ref.path)) : fsGetDoc(ref); }
+function getDocs(ref) { return DEMO ? Promise.resolve(demoColSnap(ref)) : fsGetDocs(ref); }
+function onSnapshot(ref, cb, errCb) {
+  if (!DEMO) return fsOnSnapshot(ref, cb, errCb);
+  var sub = { ref: ref, cb: cb };
+  demoSubs.push(sub);
+  setTimeout(function () { cb(ref.__doc ? demoDocSnap(ref.path) : demoColSnap(ref)); }, 0);
+  return function () { var i = demoSubs.indexOf(sub); if (i >= 0) demoSubs.splice(i, 1); };
+}
+function seedDemo() {
+  var DAY = 86400000, now = Date.now();
+  demoStore["boards/demo"] = { name: "Christmas (Demo)", icon: "🎄", ownerUid: "demo-owner", ownerName: "Alex", createdAt: now - 30 * DAY };
+  var people = [
+    ["mom", "Mom", "Family", 150, "Loves gardening and anything cozy. Size M."],
+    ["dad", "Dad", "Family", 120, "Into grilling and podcasts."],
+    ["sam", "Sam", "Friends", 60, "Board games, coffee, hiking."],
+    ["jo", "Jo", "Coworkers", 40, "Secret Santa. Likes candles and snacks."]
+  ];
+  people.forEach(function (p, i) { demoStore["boards/demo/people/" + p[0]] = { name: p[1], group: p[2], budget: p[3], notes: p[4], createdAt: now - 29 * DAY + i }; });
+  var gifts = [
+    ["mom", "Cashmere throw blanket", 89, "https://www.example.com/blanket", "idea", "Sam", null, { priceDropped: true, priceWas: 89, priceNow: 64, priceDropAt: now - 3600000 }],
+    ["mom", "Herb garden starter kit", 35, "", "bought", "Alex", "Alex", {}],
+    ["dad", "Smart meat thermometer", 59, "https://www.example.com/thermometer", "idea", "Alex", null, {}],
+    ["dad", "Hot sauce sampler", 28, "", "wrapped", "Alex", "Alex", {}],
+    ["sam", "Cooperative board game", 45, "https://www.example.com/game", "idea", "Jo", null, {}],
+    ["sam", "Insulated trail mug", 24, "", "idea", "Alex", null, {}],
+    ["jo", "Sampler candle set", 22, "", "bought", "Alex", "Alex", {}]
+  ];
+  gifts.forEach(function (g, i) {
+    demoStore["boards/demo/gifts/g" + i] = Object.assign({ personId: g[0], title: g[1], price: g[2], url: g[3], notes: "", status: g[4], imageUrl: null, addedBy: g[5], boughtBy: g[6], createdAt: now - (20 - i) * DAY }, g[7]);
+  });
+  demoStore["boards/demo/activity/a1"] = { text: "Alex added “Cashmere throw blanket” for Mom", name: "Alex", createdAt: now - 5 * DAY };
+  demoStore["boards/demo/activity/a2"] = { text: "Sam added “Cooperative board game” for Sam", name: "Jo", createdAt: now - 2 * DAY };
+}
+if (DEMO) seedDemo();
 
 // Web Push (price-drop alerts) — key pair from Firebase console > Project
 // settings > Cloud Messaging > Web configuration > Web Push certificates.
@@ -979,8 +1066,9 @@ const VAPID_KEY = "BJNnS2u6z_jO-4mS555wxD9O7viJxa1T3lNh7S7isa7o314gxKQAf8SHJ0ujS
       var panel = h("div", { class: "user-menu-panel", role: "menu" },
         h("div", { class: "user-menu-name", text: state.name }),
         themeField,
-        showYourLists ? h("button", { class: "user-menu-item", type: "button", role: "menuitem", onclick: function () { navigate("/"); } }, svg(ICON_LIST), "Your Lists") : null,
-        h("button", { class: "user-menu-item danger", type: "button", role: "menuitem", onclick: function () { signOut(auth); } }, svg(ICON_SIGN_OUT), "Sign Out"));
+        showYourLists && !DEMO ? h("button", { class: "user-menu-item", type: "button", role: "menuitem", onclick: function () { navigate("/"); } }, svg(ICON_LIST), "Your Lists") : null,
+        DEMO ? h("button", { class: "user-menu-item", type: "button", role: "menuitem", onclick: function () { location.href = "/"; } }, svg(ICON_SIGN_OUT), "Exit demo")
+          : h("button", { class: "user-menu-item danger", type: "button", role: "menuitem", onclick: function () { signOut(auth); } }, svg(ICON_SIGN_OUT), "Sign Out"));
       wrap.appendChild(panel);
       btn.setAttribute("aria-expanded", "true");
       function close() {
@@ -1362,7 +1450,7 @@ const VAPID_KEY = "BJNnS2u6z_jO-4mS555wxD9O7viJxa1T3lNh7S7isa7o314gxKQAf8SHJ0ujS
     return card;
   }
 
-  function shareUrl() { return location.origin + "/b/" + boardId; }
+  function shareUrl() { return location.origin + (DEMO ? "/demo" : "/b/" + boardId); }
 
   function render() {
     $("#title").textContent = state.boardName || "Gift list";
@@ -1470,7 +1558,7 @@ const VAPID_KEY = "BJNnS2u6z_jO-4mS555wxD9O7viJxa1T3lNh7S7isa7o314gxKQAf8SHJ0ujS
     var link = shareUrl();
     var form = h("div", { class: "modal", role: "dialog", "aria-modal": "true", "aria-label": "Invite to this list" },
       h("h3", { text: "Invite to This List" }),
-      h("p", { style: "color:var(--label-2); margin:0; font:var(--tx-subhead);" }, "Anyone with this link can view and edit the list:"),
+      h("p", { style: "color:var(--label-2); margin:0; font:var(--tx-subhead);" }, DEMO ? "Share this link to show off the demo:" : "Anyone with this link can view and edit the list:"),
       h("div", { class: "notice share" }, h("code", { text: link }),
         h("button", { class: "btn filled", type: "button", onclick: function () {
           navigator.clipboard.writeText(link).then(function () { toast("Link copied"); }, function () { toast("Couldn't copy — select the link above and copy it manually."); });
@@ -1484,7 +1572,7 @@ const VAPID_KEY = "BJNnS2u6z_jO-4mS555wxD9O7viJxa1T3lNh7S7isa7o314gxKQAf8SHJ0ujS
 
   function updateNotifBtn() {
     var btn = $("#notif-toggle");
-    if (!state.uid || !notifSupported()) { btn.hidden = true; return; }
+    if (DEMO || !state.uid || !notifSupported()) { btn.hidden = true; return; }
     btn.hidden = false;
     var on = Notification.permission === "granted" && !!localStorage.getItem("wrapsheet-push-token");
     btn.classList.toggle("active", on);
@@ -1531,7 +1619,7 @@ const VAPID_KEY = "BJNnS2u6z_jO-4mS555wxD9O7viJxa1T3lNh7S7isa7o314gxKQAf8SHJ0ujS
     if (on) disablePushAlerts(); else enablePushAlerts();
   });
 
-  if (notifSupported()) {
+  if (notifSupported() && !DEMO) {
     try {
       messagingIsSupported().then(function (ok) {
         if (!ok) return;
@@ -1744,6 +1832,7 @@ const VAPID_KEY = "BJNnS2u6z_jO-4mS555wxD9O7viJxa1T3lNh7S7isa7o314gxKQAf8SHJ0ujS
 
   /* ---- router ---- */
   function boardIdFromPath() {
+    if (DEMO) return "demo";
     var m = location.pathname.match(/^\/b\/([A-Za-z0-9_-]{8,})$/);
     return m ? m[1] : null;
   }
@@ -1752,6 +1841,7 @@ const VAPID_KEY = "BJNnS2u6z_jO-4mS555wxD9O7viJxa1T3lNh7S7isa7o314gxKQAf8SHJ0ujS
     return Array.from(bytes, function (b) { return b.toString(16).padStart(2, "0"); }).join("");
   }
   function navigate(path) {
+    if (DEMO) return;
     try { history.pushState(null, "", path); } catch (e) {}
     route();
   }
@@ -1802,7 +1892,7 @@ const VAPID_KEY = "BJNnS2u6z_jO-4mS555wxD9O7viJxa1T3lNh7S7isa7o314gxKQAf8SHJ0ujS
       state.gifts = snap.docs.map(function (d) { return Object.assign({}, d.data(), { id: d.id }); });
       state.gotG = true; render();
       state.gifts.forEach(function (g) {
-        if (!g.url || g.imageUrl || enrichAttempted[g.id]) return;
+        if (DEMO || !g.url || g.imageUrl || enrichAttempted[g.id]) return;
         enrichAttempted[g.id] = true;
         fetchLinkMeta(g.url).then(function (meta) {
           if (!meta) return;
@@ -1881,6 +1971,13 @@ document.getElementById("google-in").addEventListener("click", function () {
   });
 });
 
+if (DEMO) {
+  document.body.classList.add("is-demo");
+  document.getElementById("demo-bar").hidden = false;
+  document.getElementById("gate").hidden = true;
+  window.__gl.setUser({ uid: "demo", displayName: "Demo visitor" });
+  window.__gl.route();
+} else {
 getRedirectResult(auth).catch(function (e) { console.error(e); showGateHelp(); });
 
 onAuthStateChanged(auth, function (user) {
@@ -1890,6 +1987,7 @@ onAuthStateChanged(auth, function (user) {
   window.__gl.setUser(user);
   window.__gl.route();
 });
+}
 
 /* pull to refresh (touch devices only) */
 (function () {
