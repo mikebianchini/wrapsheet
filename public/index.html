@@ -264,7 +264,6 @@ button.brand-lockup { border: 0; background: transparent; padding: 0; cursor: po
 .icon-btn.active { color: var(--green); }
 .demo-bar { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 12px; padding: 8px 16px; background: var(--brand-gold); color: #0E2745; font: var(--tx-subhead); font-weight: 600; text-align: center; }
 .demo-bar a { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
-.is-demo #board-new-list { display: none; }
 /* custom hover tooltip (native title's timing/visibility is inconsistent
    across browsers) — reuses --label/--bg so it auto-inverts per theme */
 [data-tip] { position: relative; }
@@ -1572,7 +1571,8 @@ const VAPID_KEY = "BJNnS2u6z_jO-4mS555wxD9O7viJxa1T3lNh7S7isa7o314gxKQAf8SHJ0ujS
 
   function updateNotifBtn() {
     var btn = $("#notif-toggle");
-    if (DEMO || !state.uid || !notifSupported()) { btn.hidden = true; return; }
+    if (DEMO) { btn.hidden = false; btn.classList.remove("active"); btn.setAttribute("data-tip", "Get notified when a price drops"); return; }
+    if (!state.uid || !notifSupported()) { btn.hidden = true; return; }
     btn.hidden = false;
     var on = Notification.permission === "granted" && !!localStorage.getItem("wrapsheet-push-token");
     btn.classList.toggle("active", on);
@@ -1614,6 +1614,7 @@ const VAPID_KEY = "BJNnS2u6z_jO-4mS555wxD9O7viJxa1T3lNh7S7isa7o314gxKQAf8SHJ0ujS
   }
 
   $("#notif-toggle").addEventListener("click", function () {
+    if (DEMO) { toast("Price-drop alerts work on your own lists — sign in to turn them on."); return; }
     if (!state.uid) return;
     var on = Notification.permission === "granted" && !!localStorage.getItem("wrapsheet-push-token");
     if (on) disablePushAlerts(); else enablePushAlerts();
@@ -1826,7 +1827,7 @@ const VAPID_KEY = "BJNnS2u6z_jO-4mS555wxD9O7viJxa1T3lNh7S7isa7o314gxKQAf8SHJ0ujS
     }, function (err) { console.error(err); toast("Couldn't duplicate the list."); resetBtn(); });
   }
   $("#create-list").addEventListener("click", createListModal);
-  $("#board-new-list").addEventListener("click", createListModal);
+  $("#board-new-list").addEventListener("click", function () { if (DEMO) { toast("Sign in to create your own lists."); return; } createListModal(); });
   $("#join-list").addEventListener("click", joinListModal);
   $("#back-home").addEventListener("click", function () { navigate("/"); });
 
