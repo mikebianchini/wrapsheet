@@ -954,6 +954,9 @@ body.is-reordering, body.is-reordering * { cursor: grabbing !important; -webkit-
 .fs-seg.five .fs-dot { display: none; }
 .gm-seg .fs-seg-btn { font-size: 13.5px; gap: 5px; padding-inline: 4px; }
 .gm-seg .fs-dot { width: 7px; height: 7px; }
+.demo-bar { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 12px; padding: 8px 16px; background: #FFD000; color: #1b1b1b; font: 600 14px/1.3 -apple-system, Helvetica, Arial, sans-serif; text-align: center; }
+.demo-bar a { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.is-demo #back-home { display: none; }
 </style>
 </head>
 <body>
@@ -1011,6 +1014,7 @@ body.is-reordering, body.is-reordering * { cursor: grabbing !important; -webkit-
 </div>
 
 <div id="app-root" hidden>
+  <div id="demo-bar" class="demo-bar" hidden><span>You're exploring a demo. Changes aren't saved.</span> <a href="/">Start your own list</a></div>
   <header class="navbar" id="app-navbar">
     <div class="navbar-inner">
       <div class="navbar-leading">
@@ -1081,8 +1085,9 @@ import {
   getRedirectResult, onAuthStateChanged, signOut
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import {
-  getFirestore, collection, doc, addDoc, updateDoc, deleteDoc, setDoc, getDoc, getDocs, onSnapshot, serverTimestamp,
-  query, orderBy, limit
+  getFirestore, collection as fsCollection, doc as fsDoc, addDoc as fsAddDoc, updateDoc as fsUpdateDoc, deleteDoc as fsDeleteDoc,
+  setDoc as fsSetDoc, getDoc as fsGetDoc, getDocs as fsGetDocs, onSnapshot as fsOnSnapshot, serverTimestamp,
+  query as fsQuery, orderBy as fsOrderBy, limit as fsLimit
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
 // --- Fill this in with the config from Firebase console > Project settings > Your apps ---
@@ -1100,6 +1105,88 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const dbase = getFirestore(app);
+
+/* ---- Demo mode (/demo) ----
+   /demo runs the whole app against a throwaway in-memory copy of Firestore,
+   seeded with a sample list. No sign-in, nothing is saved, and nothing
+   touches the real database: every Firestore call goes through these
+   wrappers, which pass straight through to Firebase unless DEMO is on. */
+const DEMO = /^\/demo\/?$/.test(location.pathname);
+const demoStore = {};
+const demoSubs = [];
+function demoParent(path) { return path.split("/").slice(0, -1).join("/"); }
+function demoClone(v) { return v == null ? v : JSON.parse(JSON.stringify(v)); }
+function demoDocSnap(path) {
+  return { id: path.split("/").pop(), exists: function () { return path in demoStore; }, data: function () { return demoClone(demoStore[path]); } };
+}
+function demoColSnap(ref) {
+  var prefix = ref.path + "/";
+  var docs = Object.keys(demoStore).filter(function (k) { return k.indexOf(prefix) === 0 && k.slice(prefix.length).indexOf("/") < 0; }).map(demoDocSnap);
+  (ref.cons || []).forEach(function (c) {
+    if (c.t === "o") docs.sort(function (a, b) { var x = a.data()[c.field] || 0, y = b.data()[c.field] || 0; return c.dir === "desc" ? y - x : x - y; });
+    if (c.t === "l") docs = docs.slice(0, c.n);
+  });
+  return { docs: docs, empty: !docs.length, size: docs.length, forEach: function (f) { docs.forEach(f); } };
+}
+function demoNotify(path) {
+  var parent = demoParent(path);
+  setTimeout(function () {
+    demoSubs.forEach(function (s) {
+      if (s.ref.__doc && s.ref.path === path) s.cb(demoDocSnap(path));
+      else if (s.ref.__col && s.ref.path === parent) s.cb(demoColSnap(s.ref));
+    });
+  }, 0);
+}
+function demoWrite(path, data, merge) {
+  demoStore[path] = merge && demoStore[path] ? Object.assign({}, demoStore[path], demoClone(data)) : demoClone(data);
+  demoNotify(path);
+}
+function demoId() { return "d" + Math.random().toString(36).slice(2, 10); }
+function collection(db) { var segs = Array.prototype.slice.call(arguments, 1); return DEMO ? { __col: true, path: segs.join("/") } : fsCollection.apply(null, arguments); }
+function doc(db) { var segs = Array.prototype.slice.call(arguments, 1); return DEMO ? { __doc: true, path: segs.join("/"), id: segs[segs.length - 1] } : fsDoc.apply(null, arguments); }
+function query(ref) { return DEMO ? { __col: true, path: ref.path, cons: Array.prototype.slice.call(arguments, 1) } : fsQuery.apply(null, arguments); }
+function orderBy(field, dir) { return DEMO ? { t: "o", field: field, dir: dir } : fsOrderBy(field, dir); }
+function limit(n) { return DEMO ? { t: "l", n: n } : fsLimit(n); }
+function addDoc(ref, data) { if (!DEMO) return fsAddDoc(ref, data); var id = demoId(); demoWrite(ref.path + "/" + id, data); return Promise.resolve({ id: id }); }
+function setDoc(ref, data, opts) { if (!DEMO) return fsSetDoc(ref, data, opts); demoWrite(ref.path, data, opts && opts.merge); return Promise.resolve(); }
+function updateDoc(ref, data) { if (!DEMO) return fsUpdateDoc(ref, data); demoWrite(ref.path, data, true); return Promise.resolve(); }
+function deleteDoc(ref) { if (!DEMO) return fsDeleteDoc(ref); delete demoStore[ref.path]; demoNotify(ref.path); return Promise.resolve(); }
+function getDoc(ref) { return DEMO ? Promise.resolve(demoDocSnap(ref.path)) : fsGetDoc(ref); }
+function getDocs(ref) { return DEMO ? Promise.resolve(demoColSnap(ref)) : fsGetDocs(ref); }
+function onSnapshot(ref, cb, errCb) {
+  if (!DEMO) return fsOnSnapshot(ref, cb, errCb);
+  var sub = { ref: ref, cb: cb };
+  demoSubs.push(sub);
+  setTimeout(function () { cb(ref.__doc ? demoDocSnap(ref.path) : demoColSnap(ref)); }, 0);
+  return function () { var i = demoSubs.indexOf(sub); if (i >= 0) demoSubs.splice(i, 1); };
+}
+function seedDemo() {
+  var DAY = 86400000, now = Date.now();
+  demoStore["boards/demo"] = { name: "Christmas (Demo)", ownerUid: "demo-owner", ownerName: "Alex", createdAt: now - 30 * DAY };
+  var people = [
+    ["mom", "Mom", "Family", 150, "Loves gardening and anything cozy. Size M."],
+    ["dad", "Dad", "Family", 120, "Into grilling and podcasts."],
+    ["sam", "Sam", "Friends", 60, "Board games, coffee, hiking."],
+    ["jo", "Jo", "Other", 40, "Secret Santa. Likes candles and snacks."]
+  ];
+  people.forEach(function (p, i) { demoStore["boards/demo/people/" + p[0]] = { name: p[1], group: p[2], budget: p[3], notes: p[4], createdAt: now - 29 * DAY + i }; });
+  var gifts = [
+    ["mom", "Cashmere throw blanket", 89, "https://www.example.com/blanket", "idea", "Sam", null],
+    ["mom", "Herb garden starter kit", 35, "", "bought", "Alex", "Alex"],
+    ["mom", "Gardening gloves", 18, "", "delivered", "Alex", "Alex"],
+    ["dad", "Smart meat thermometer", 59, "https://www.example.com/thermometer", "idea", "Alex", null],
+    ["dad", "Hot sauce sampler", 28, "", "wrapped", "Alex", "Alex"],
+    ["sam", "Cooperative board game", 45, "https://www.example.com/game", "idea", "Jo", null],
+    ["sam", "Insulated trail mug", 24, "", "idea", "Alex", null],
+    ["jo", "Sampler candle set", 22, "", "bought", "Alex", "Alex"]
+  ];
+  gifts.forEach(function (g, i) {
+    demoStore["boards/demo/gifts/g" + i] = { personId: g[0], title: g[1], price: g[2], url: g[3], notes: "", status: g[4], imageUrl: null, addedBy: g[5], boughtBy: g[6], createdAt: now - (20 - i) * DAY };
+  });
+  demoStore["boards/demo/activity/a1"] = { text: "Alex added “Cashmere throw blanket” for Mom", name: "Alex", createdAt: now - 5 * DAY };
+  demoStore["boards/demo/activity/a2"] = { text: "Jo added “Cooperative board game” for Sam", name: "Jo", createdAt: now - 2 * DAY };
+}
+if (DEMO) seedDemo();
 
 (function () {
   "use strict";
@@ -1129,7 +1216,7 @@ const dbase = getFirestore(app);
     var u = svg("M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 3a4 4 0 1 1 0 8 4 4 0 0 1 0-8z"); u.setAttribute("aria-hidden", "true");
     var o = svg("M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"); o.setAttribute("aria-hidden", "true");
     box.appendChild(h("span", { class: "whoami-user" }, u, h("span", { class: "whoami-name", text: state.name })));
-    box.appendChild(h("button", { class: "btn plain whoami-out", type: "button", onclick: function () { signOut(auth); } }, o, h("span", { text: "Sign Out" })));
+    box.appendChild(h("button", { class: "btn plain whoami-out", type: "button", onclick: function () { if (DEMO) { location.href = "/"; } else { signOut(auth); } } }, o, h("span", { text: DEMO ? "Exit demo" : "Sign Out" })));
   }
   function svg(pathData, viewBox) {
     var s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -1921,7 +2008,7 @@ const dbase = getFirestore(app);
       } }));
   }
 
-  function shareUrl() { return location.origin + "/b/" + boardId; }
+  function shareUrl() { return location.origin + (DEMO ? "/demo" : "/b/" + boardId); }
 
   /* ---- phone navigation: roster -> person screen ---- */
   function openPerson(pid) {
@@ -2144,7 +2231,7 @@ const dbase = getFirestore(app);
   function inviteSheetFallback(link) {
     var form = h("div", { class: "modal", role: "dialog", "aria-modal": "true", "aria-label": "Invite to this list" },
       h("h3", { text: "Invite to This List" }),
-      h("p", { style: "color:var(--label-2); margin:0; font:var(--tx-subhead);" }, "Anyone with this link can view and edit the list:"),
+      h("p", { style: "color:var(--label-2); margin:0; font:var(--tx-subhead);" }, DEMO ? "Share this link to show off the demo:" : "Anyone with this link can view and edit the list:"),
       h("div", { class: "notice share" }, h("code", { text: link }),
         h("button", { class: "btn filled", type: "button", text: "Copy Link", onclick: function () {
           navigator.clipboard.writeText(link).then(function () { toast("Link copied"); }, function () { toast("Couldn't copy — select the link above and copy it manually."); });
@@ -2354,6 +2441,7 @@ const dbase = getFirestore(app);
 
   /* ---- router ---- */
   function boardIdFromPath() {
+    if (DEMO) return "demo";
     var m = location.pathname.match(/^\/b\/([A-Za-z0-9_-]{8,})$/);
     return m ? m[1] : null;
   }
@@ -2362,6 +2450,7 @@ const dbase = getFirestore(app);
     return Array.from(bytes, function (b) { return b.toString(16).padStart(2, "0"); }).join("");
   }
   function navigate(path) {
+    if (DEMO) return;
     try { history.pushState(null, "", path); } catch (e) {}
     route();
   }
@@ -2476,6 +2565,13 @@ document.getElementById("google-in").addEventListener("click", function () {
   });
 });
 
+if (DEMO) {
+  document.body.classList.add("is-demo");
+  document.getElementById("demo-bar").hidden = false;
+  document.getElementById("gate").hidden = true;
+  window.__gl.setUser({ uid: "demo", displayName: "Demo visitor" });
+  window.__gl.route();
+} else {
 getRedirectResult(auth).catch(function (e) { console.error(e); });
 
 onAuthStateChanged(auth, function (user) {
@@ -2485,6 +2581,7 @@ onAuthStateChanged(auth, function (user) {
   window.__gl.setUser(user);
   window.__gl.route();
 });
+}
 
 
 </script>
